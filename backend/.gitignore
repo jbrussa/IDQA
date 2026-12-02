@@ -9,3 +9,6 @@ venv.bak/
 
 __pycache__/
 *.pyc
+# Datos locales (sesiones, historial y bases subidas por usuarios)
+database/base.db
+upload-database/

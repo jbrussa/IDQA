@@ -2,6 +2,7 @@ import json
 import sqlite3
 from typing import List, Dict
 import os
+from pathlib import Path
 from datetime import datetime,timedelta
 from fastapi import HTTPException
 
@@ -10,9 +11,14 @@ class SQLite_service:
     def __init__(self, db_path: str):
         self.db_path = db_path
 
-    def get_connection(self):
+    def get_connection(self, read_only: bool = False):
+        if read_only:
+            # Modo solo lectura a nivel SQLite: ninguna consulta puede modificar la base
+            uri = Path(self.db_path).resolve().as_uri() + "?mode=ro"
+            return sqlite3.connect(uri, uri=True)
         return sqlite3.connect(self.db_path)
-    
+
+    @staticmethod
     def get_database_path_for_session(session_id: str, default_db: str = "database/Chinook_Sqlite.sqlite") -> str:
         """
         Determina qué base de datos usar para una sesión:
@@ -75,13 +81,13 @@ class SQLite_service:
         return schema
     
 
-    def execute_sql_query(self, sql_code: str) -> str:
+    def execute_sql_query(self, sql_code: str, read_only: bool = False) -> str:
         try:
-            with self.get_connection() as conn:
+            with self.get_connection(read_only=read_only) as conn:
                 cursor = conn.cursor()
                 cursor.execute(sql_code)
 
-                if sql_code.strip().lower().startswith("select"):
+                if cursor.description is not None:
                     # Buscamos el nombre de las columnas
                     columns = [desc[0] for desc in cursor.description]
                     # Obtenemos todas las filas, lista de tuplas
@@ -202,23 +208,57 @@ class SQLite_service:
                 cursor.execute("INSERT INTO historial (idsession, rol, mensaje, fecha_hora) VALUES (?, ?, ?, ?)", (session_id, "assistant", response, dateTimeResponseFormatted))   
                 conn.commit()
 
-    def search_history(self, session_id: str) -> list[str]:
-         
+    def search_history(self, session_id: str, limit: int = 10) -> list[str]:
+        """Devuelve los últimos `limit` mensajes de la sesión, en orden cronológico."""
         db_path = os.path.join("database", "base.db")
 
         with sqlite3.connect(db_path) as conn:
-
             cursor = conn.cursor()
-
-            # buscar en bd los datos y los traigo como una lista de string
             history = cursor.execute("""
-        SELECT rol, mensaje 
-        FROM historial 
-        WHERE idsession = ? 
-        ORDER BY fecha_hora ASC ;
-        """, (session_id,)).fetchall()
-            
-            # formatear en par rol mensaje
-            history_format = [f"{rol}: {mensaje}" for rol, mensaje in history]
+                SELECT rol, mensaje FROM (
+                    SELECT rol, mensaje, id FROM historial
+                    WHERE idsession = ?
+                    ORDER BY id DESC
+                    LIMIT ?
+                ) ORDER BY id ASC
+            """, (session_id, limit)).fetchall()
 
-        return history_format
+        # formatear en par rol mensaje
+        return [f"{rol}: {mensaje}" for rol, mensaje in history]
+
+    ## USO (límites de la demo)
+    def create_table_uso(self) -> None:
+        with sqlite3.connect(self.db_path) as conn:
+            conn.execute("""
+            CREATE TABLE IF NOT EXISTS uso (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                ip TEXT NOT NULL,
+                idsession TEXT NOT NULL,
+                fecha_hora TEXT NOT NULL,
+                tokens INTEGER NOT NULL DEFAULT 0
+            )
+            """)
+            conn.execute("CREATE INDEX IF NOT EXISTS idx_uso_fecha ON uso (fecha_hora)")
+            conn.commit()
+
+    def insert_uso(self, ip: str, session_id: str, tokens: int) -> None:
+        with sqlite3.connect(self.db_path) as conn:
+            conn.execute(
+                "INSERT INTO uso (ip, idsession, fecha_hora, tokens) VALUES (?, ?, ?, ?)",
+                (ip, session_id, datetime.now().isoformat(), tokens),
+            )
+            conn.commit()
+
+    def count_questions_by_ip(self, ip: str, since: datetime) -> int:
+        with sqlite3.connect(self.db_path) as conn:
+            return conn.execute(
+                "SELECT COUNT(*) FROM uso WHERE ip = ? AND fecha_hora >= ?",
+                (ip, since.isoformat()),
+            ).fetchone()[0]
+
+    def sum_tokens(self, since: datetime) -> int:
+        with sqlite3.connect(self.db_path) as conn:
+            return conn.execute(
+                "SELECT COALESCE(SUM(tokens), 0) FROM uso WHERE fecha_hora >= ?",
+                (since.isoformat(),),
+            ).fetchone()[0]

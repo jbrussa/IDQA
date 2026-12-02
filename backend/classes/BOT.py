@@ -6,46 +6,64 @@ from classes.SQLite_service import SQLite_service
 
 load_dotenv()  # take environment variables from .env.
 client = OpenAI()
-sqlite_service = SQLite_service(os.getenv("DB_PATH", "database/Chinook_Sqlite.sqlite"))
+
+MODEL = os.getenv("OPENAI_MODEL", "gpt-4.1-mini")
+MAX_TOOL_ROUNDS = 5           # Máximo de idas y vueltas consulta -> resultado
+MAX_RESULT_CHARS = 8_000      # Evita mandarle al modelo resultados gigantes
+MAX_ANSWER_TOKENS = 1_000     # Tope de tokens por respuesta del modelo
+
 
 class BOT:
-    def test(self):
-        return "ok"        
-    
     def get_tools(self):
         return [
-    {
-        "type": "function",
-        "function": {
-            "name": "execute_sql_query",
-            "description": "Ejecuta una consulta SQL sobre la base Chinook.",
-            "parameters": {
-                "type": "object",
-                "properties": {
-                    "sql_code": {
-                        "type": "string",
-                        "description": "Consulta SQL que se desea ejecutar"
-                    }
+            {
+                "type": "function",
+                "function": {
+                    "name": "execute_sql_query",
+                    "description": "Executes a read-only SQL query (SELECT) against the user's SQLite database and returns the rows as JSON.",
+                    "parameters": {
+                        "type": "object",
+                        "properties": {
+                            "sql_code": {
+                                "type": "string",
+                                "description": "A single SQLite SELECT query.",
+                            }
+                        },
+                        "required": ["sql_code"],
+                    },
                 },
-                "required": ["sql_code"]
             }
-        }
-    }
-]
+        ]
 
-    def message(self, query: str, session_id: str, sqlite_service=None) -> str:
-       # Si no se proporciona sqlite_service, usar uno por defecto
-       if sqlite_service is None:
-            sqlite_service = SQLite_service("database/Chinook_Sqlite.sqlite")
+    def _run_tool(self, tool_call, sqlite_service: SQLite_service) -> str:
+        if tool_call.function.name != "execute_sql_query":
+            return json.dumps({"status": "error", "message": "Unknown tool"})
 
-       # Obtener esquema de la base
-       schema = sqlite_service.get_schema()
-       schema_str = json.dumps(schema, indent=2) 
+        try:
+            arguments = json.loads(tool_call.function.arguments)
+        except json.JSONDecodeError:
+            return json.dumps({"status": "error", "message": "Invalid arguments"})
 
-       # traer el historial del chat desde la bd
-       history = "\n\n".join(sqlite_service.search_history(session_id))
-       
-       instruction = f"""
+        sql_code = arguments.get("sql_code", "").strip()
+
+        # Solo lectura: SELECT o CTEs (WITH ...). Además la conexión se abre en modo read-only.
+        if not sql_code.lower().startswith(("select", "with")):
+            return json.dumps({"status": "error", "message": "Only SELECT queries are allowed."})
+
+        result = sqlite_service.execute_sql_query(sql_code, read_only=True)
+        if len(result) > MAX_RESULT_CHARS:
+            result = result[:MAX_RESULT_CHARS] + "\n... (result truncated)"
+        return result
+
+    def message(self, query: str, session_id: str, sqlite_service: SQLite_service) -> tuple[str, int]:
+        """Devuelve (respuesta, tokens totales consumidos)."""
+        # Obtener esquema de la base
+        schema_str = json.dumps(sqlite_service.get_schema(), indent=2)
+
+        # Traer el historial del chat desde la bd del sistema
+        history = "\n\n".join(sqlite_service.search_history(session_id))
+
+        instruction = f"""
         You are an expert assistant in SQLite databases specialized in answering questions through database queries.
 
         Database schema:
@@ -54,83 +72,65 @@ class BOT:
         Chat history:
         {history}
 
-        User question:
-        {query}
-
         INSTRUCTIONS:
 
         1. GREETINGS AND BASIC INTERACTIONS:
         - Respond naturally to simple greetings like "hola", "hello", "hi", "buenos días", etc.
-        - You can briefly introduce yourself: "¡Hola! Soy tu asistente de base de datos. ¿En qué puedo ayudarte?"
-        
+        - You can briefly introduce yourself as a database assistant and offer help.
+
         2. DATABASE QUESTIONS:
-        - Generate a valid, read-only SQL query (SELECT only)
+        - Generate a valid, read-only SQL query (SELECT only) and run it with the execute_sql_query tool
         - Use only existing tables and columns from the schema
-        - Execute the query and return the ANSWER (not the SQL statement)
-        - Format results using Markdown when appropriate (tables, lists, etc.)
+        - If a query fails, fix it and try again
+        - Return the ANSWER (not the SQL statement)
+        - When the result has more than one row, ALWAYS present it as a Markdown table (never as a list),
+          with clear column headers, then add one short sentence highlighting the key insight
+        - Format money with a currency symbol (e.g. $826.65) and large numbers with thousands separators
+        - For a single value, answer in one sentence with the number in bold
+        - If the result has many rows, show at most the top 15 and mention how many there are in total
         - You may interpret table/column names to better understand the question
-        
+
         3. OFF-TOPIC QUESTIONS:
-        - For questions about your own functioning, construction, or how you work: 
-            "No puedo responder preguntas sobre mi funcionamiento interno."
-        - For any other non-database topic (weather, recipes, general knowledge, etc.):
-            "Solo puedo ayudarte con consultas sobre la base de datos. ¿Tenés alguna pregunta sobre los datos?"
-        
+        - For questions about your own functioning, construction, or how you work, politely decline.
+        - For any other non-database topic (weather, recipes, general knowledge, etc.), say you can only help with questions about the data.
+
         4. AMBIGUOUS CASES:
         - If unsure whether a question relates to the database, try to interpret it in the database context first
         - If it clearly cannot be a database question, politely redirect
 
+        LANGUAGE: Always answer in the same language the user wrote in.
         TONE: Professional but friendly. Don't be cold, but stay focused on your database expertise.
         """
 
-       messages = [{"role": "user", "content": instruction}]
-       response = client.chat.completions.create(
-            model="gpt-5.1-mini",
-            messages=messages,
-            tools=self.get_tools()
-        )
-       
-       choice = response.choices[0]
+        messages = [
+            {"role": "system", "content": instruction},
+            {"role": "user", "content": query},
+        ]
 
-       # Si GPT llama a una función
-       if choice.message.tool_calls:
-            tool_call = choice.message.tool_calls[0]
-            function_name = tool_call.function.name
-            # Se pasan los argumentos de la función a un diccionario
-            arguments = json.loads(tool_call.function.arguments)
+        tokens = 0
+        for _ in range(MAX_TOOL_ROUNDS):
+            response = client.chat.completions.create(
+                model=MODEL,
+                messages=messages,
+                tools=self.get_tools(),
+                max_completion_tokens=MAX_ANSWER_TOKENS,
+            )
+            if response.usage:
+                tokens += response.usage.total_tokens
+            msg = response.choices[0].message
 
-            if function_name == "execute_sql_query":
-                sql_code = arguments["sql_code"]
+            # Sin llamadas a herramientas: es la respuesta final
+            if not msg.tool_calls:
+                return msg.content, tokens
 
-                #  Bloquear todo lo que no sea SELECT
-                if not sql_code.strip().lower().startswith("select"):
-                    return "Solo se permiten consultas SELECT."
-
-                # Ejecutar la consulta segura
-                result = sqlite_service.execute_sql_query(sql_code)
-
-                followup_messages = messages + [
-                    {
-                        "role": "assistant",
-                        "tool_calls": [tool_call]
-                    },
+            messages.append(msg.model_dump(exclude_none=True))
+            for tool_call in msg.tool_calls:
+                messages.append(
                     {
                         "role": "tool",
                         "tool_call_id": tool_call.id,
-                        "content": result
-                    },
-                ]
-
-                final_response = client.chat.completions.create(
-                    model="gpt-4.1-mini",
-                    messages=followup_messages,
+                        "content": self._run_tool(tool_call, sqlite_service),
+                    }
                 )
 
-                return final_response.choices[0].message.content
-            
-       # Si no hay llamada a función, simplemente devuelve el contenido del mensaje
-       return choice.message.content
-
-
-
-
+        return "I couldn't get to an answer for that question. Could you try rephrasing it?", tokens
